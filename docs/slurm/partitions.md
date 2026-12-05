@@ -60,9 +60,9 @@ Beagle3 users have access to the Beagle3 partitions in addition to the shared pa
 
       |   Partition  | # of Nodes | # of Cores/node | CPU Type  | # of GPUs/node | GPU Type | Memory/node | <div style="width:158px">Nodelist</div> |
       |------------|-------|--------|-----------|------|----------|--------|----------|
-      | `broadwl`    | 323   | 28   | e5-2680v4 | None | None     | 64 GB  | vary |
-      | `broadwl-lc` | 14    | 28   | e5-2680v4 | None | None     | 64 GB  | midway2-[0203-0216] |
-      | `bigmem2`    | 5     | 28   | e5-2680v4 | None | None     | 512 GB | midway2-bigmem[01-04,06]|
+      | `broadwl`    | 193   | 28   | e5-2680v4 | None | None     | 64 GB  | vary |
+      | `broadwl-lc` | 19    | 28   | e5-2680v4 | None | None     | 64 GB  | midway2-[0203-0216,0441-0445] |
+      | `bigmem2`    | 3     | 28   | e5-2680v4 | None | None     | 512 GB | midway2-bigmem[01,03-04]|
       | `gpu2`       | 6     | 28   | e5-2680v4 | 4    | k80      | 128 GB | midway2-gpu[01-06] |
 
 === "DaLI - Shared"
