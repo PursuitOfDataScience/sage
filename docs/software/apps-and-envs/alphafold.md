@@ -21,7 +21,7 @@ alphafold/2.0.0  alphafold/2.2.0  alphafold/2.3.2(default)  alphafold/3.0.0  alp
 ```
 
 ### AlphaFold 2
-AlphaFold 2 source code and running scripts (e.g., `run_alphafold.py`) can be found on the [AlphaFold GitHub repository](https://github.com/deepmind/alphafold).
+AlphaFold 2 source code and running scripts (e.g., `run_alphafold.py`) can be found on the [AlphaFold GitHub repository](https://github.com/google-deepmind/alphafold).
 
 The reference datasets for different versions of AlphaFold are accessible under (see also [AlphaFold/ColabFold datasets](../../data_sharing/databases/alphafold.md)):
 - `/software/alphafold-data/`
@@ -79,7 +79,7 @@ For single-chain proteins, the gains over AF2 are modest.
 ### System requirements
 
 #### AlphaFold 2
-- **GPU:** V100 or higher (NVIDIA GPU with compute capability ≥8.0 recommended)
+- **GPU:** V100 or higher (A100 or higher recommended for large proteins; compute capability ≥8.0 required for best performance)
 - **CUDA:** Version 11.3 or higher
 - **Memory:** 32GB RAM minimum (64GB recommended for large proteins or multiple jobs)
 
@@ -143,7 +143,7 @@ python run_alphafold.py \
   --max_template_date=2022-1-1 \
   --db_preset=full_dbs \
   --use_gpu_relax=true \
-  --output_dir=out_alphafold_2.1.1_multi-monomer \
+  --output_dir=out_alphafold_multi-monomer \
   --fasta_paths=T1083.fasta,T1084.fasta
 ```
 
