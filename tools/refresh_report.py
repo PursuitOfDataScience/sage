@@ -18,6 +18,13 @@ this once the guards have run. It reads, all optional except the first:
 and writes title.txt, message.txt (the commit message) and body.md into the same DIR.
 A guard is anything that has to pass for the refresh to merge itself, and the body says
 which did not, so the pull request a person is asked to review explains why.
+
+    python tools/refresh_report.py DIR --website
+
+is the workflow's last step, run after anything has merged: from web-summary.json alone
+it says what the website refresh could not do, as GitHub annotations and in the step
+summary, and exits 1 when a person has to act on it. A host that is down is a warning
+until the scraper calls it overdue; a scrape the breaker refused is always an error.
 """
 
 from __future__ import annotations
@@ -129,6 +136,10 @@ def moved(directory: str) -> tuple[dict, list[str]]:
     return changes, lines
 
 
+def _hosts(rows: list) -> str:
+    return f"{len(rows)} host" + ("s" if len(rows) != 1 else "")
+
+
 def build(directory: str, stamp_path: str, day: str) -> tuple[str, str, str]:
     """(title, commit message, pull request body)."""
     run = _json(directory, "web-summary.json")
@@ -142,9 +153,12 @@ def build(directory: str, stamp_path: str, day: str) -> tuple[str, str, str]:
 
     added, changed = run.get("added", []), run.get("changed", [])
     removed, failures = run.get("removed", []), run.get("failed", [])
+    refused, down = run.get("refused", ""), run.get("hosts_down", [])
     span = f"{old}..{new}" if old != new else f"unchanged at {new}"
     web = (f"web {len(added)} added, {len(changed)} changed, {len(removed)} removed, "
-           f"{len(failures)} failed")
+           f"{len(failures)} failed") + (f", {_hosts(down)} down" if down else "")
+    if refused:
+        web = "web not refreshed"
     title = f"Corpus refresh {day}: User Guide {span}, {web}"
 
     docs_line = (f"docs/: {len(docs['A'])} added, {len(docs['M'])} changed, "
@@ -157,6 +171,11 @@ def build(directory: str, stamp_path: str, day: str) -> tuple[str, str, str]:
                   f"removed, {len(failures)} failed; "
                   f"{len(run.get('available_not_included', []))} sitemap pages available, "
                   "not included.")
+    if down:
+        pages_line += (f" {_hosts(down).capitalize()} down, pages kept as they were: "
+                       + ", ".join(row["host"] for row in down) + ".")
+    if refused:
+        pages_line = f"Website: not refreshed, the scraper refused to write: {refused}."
     changes, moved_lines = moved(directory)
     remeasured = (["Re-measured into evals/corpus_baseline.json: " + "; ".join(
         f"{key} +{len(row.get('appeared', []))} -{len(row.get('went', []))}"
@@ -173,12 +192,18 @@ def build(directory: str, stamp_path: str, day: str) -> tuple[str, str, str]:
         verdict = ("**Merging**: every guard passed and golden-set recall did not drop. "
                    "Deploy is dispatched once this lands on main.")
 
+    web_row = (f"{run.get('fetched', 0)} fetched, {len(added)} added, {len(changed)} "
+               f"changed, {len(removed)} removed, {len(failures)} failed"
+               + (f", {_hosts(down)} down" if down else ""))
     body = [f"## Corpus refresh, {day}", "", verdict, "",
             "| | |", "| :- | :- |",
             f"| User Guide | {range_line.removeprefix('User Guide ')} |",
             f"| docs/ | {docs_line.removeprefix('docs/: ')} |",
-            f"| web/ | {run.get('fetched', 0)} fetched, {len(added)} added, {len(changed)} "
-            f"changed, {len(removed)} removed, {len(failures)} failed |", ""]
+            f"| web/ | {'not refreshed' if refused else web_row} |", ""]
+    if refused:
+        body += ["**web/ was not refreshed.** The scraper refused to write, so the website "
+                 "pages are as they were on main, and the run is marked failed after this "
+                 f"for a person to look at: {refused}", ""]
 
     body += ["### Guards", "", "| guard | result |", "| :- | :- |"]
     body += [f"| `{GUARD_NAMES.get(name, name)}` | {OUTCOMES.get(outcome, outcome)} |"
@@ -203,6 +228,13 @@ def build(directory: str, stamp_path: str, day: str) -> tuple[str, str, str]:
                                for row in run["redirected"]])
     if run.get("blocked"):
         listing("Blocked by robots.txt", run["blocked"])
+    if down:
+        listing("Hosts down: nothing on them was fetched, and their pages are kept as they "
+                "were until they answer again", [
+                    f"{row['host']}: {row['error']}; {row['pages']} pages, down since "
+                    f"{row['since']}" + (f", **{row['days']} days: overdue**"
+                                         if row.get("overdue") else "")
+                    for row in down])
     if run.get("stale_listing"):
         listing("Listed in web_pages.toml with no file any more (drop the line, or leave it "
                 "to be fetched again when the sitemap shows a change)", run["stale_listing"])
@@ -233,12 +265,64 @@ def build(directory: str, stamp_path: str, day: str) -> tuple[str, str, str]:
     return _plain(title), _plain(message), _plain("\n".join(body) + "\n")
 
 
+def _command(text: str, *, prop: bool = False) -> str:
+    """Text made safe for a workflow command, which reads % as an escape, and in a
+    property (`title=`) the : and , that end one too."""
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return text.replace(":", "%3A").replace(",", "%2C") if prop else text
+
+
+def website(directory: str) -> tuple[list[str], list[str], bool]:
+    """(workflow commands, step summary lines, whether the run should fail) for what the
+    website refresh could not do. Nothing at all when it could do everything."""
+    run = _json(directory, "web-summary.json")
+    commands: list[str] = []
+    summary: list[str] = []
+    fail = False
+    down = run.get("hosts_down", [])
+    if down:
+        summary += ["### Hosts the website refresh could not reach", ""]
+    for row in down:
+        line = (f"{row['host']}: {row['error']}. Its {row['pages']} pages in web/ are kept as "
+                f"they were; down since {row['since']}, {row['days']} days.")
+        if row.get("overdue"):
+            fail = True
+            title = _command(f"{row['host']} down for {row['days']} days", prop=True)
+            commands.append(f"::error title={title}::" + _command(
+                line + " Take its pages out of web_pages.toml if it is gone for good, or "
+                "leave them while RCC brings it back."))
+        else:
+            commands.append(f"::warning title={_command(row['host'] + ' is down', prop=True)}::"
+                            + _command(line))
+        summary.append(f"- {line}")
+    if down:
+        summary.append("")
+    if run.get("refused"):
+        fail = True
+        commands.append("::error title=web/ was not refreshed::" + _command(
+            f"The scraper refused to write: {run['refused']}. docs/ was refreshed without it."))
+        summary += ["### web/ was not refreshed", "",
+                    f"The scraper refused to write: {run['refused']}", ""]
+    return commands, [_plain(line) for line in summary], fail
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("directory")
     parser.add_argument("--stamp", default="docs_snapshot.json")
     parser.add_argument("--date", default=datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    parser.add_argument("--website", action="store_true",
+                        help="say what the website refresh could not do, and exit 1 when "
+                             "a person has to act on it")
     parsed = parser.parse_args()
+    if parsed.website:
+        commands, summary, fail = website(parsed.directory)
+        print("\n".join(commands) if commands else "The website refresh did everything.")
+        step = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step and summary:
+            with open(step, "a", encoding="utf-8") as handle:
+                handle.write("\n".join(summary) + "\n")
+        return 1 if fail else 0
     title, message, body = build(parsed.directory, parsed.stamp, parsed.date)
     for name, text in (("title.txt", title + "\n"), ("message.txt", message + "\n"),
                        ("body.md", body)):

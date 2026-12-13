@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 
 import pytest
@@ -38,6 +39,12 @@ A, B = f"{HOST}/resources", f"{HOST}/resources/software"
 # Ten healthy pages with no lastmod, due on every run the way the subdomain pages are, so
 # that one failing page is one failure in eleven rather than the whole run.
 FILLER = [f"{HOST}/p{n}" for n in range(10)]
+# A subdomain: no sitemap, so its pages are due every run, as Beagle3's are.
+SUB = "https://beag3.rcc.uchicago.edu"
+SUB_PAGES = [SUB, f"{SUB}/access", f"{SUB}/software"]
+SUB_ROBOTS = f"{SUB}/robots.txt"
+WEEK = timedelta(days=7)
+MONDAY = datetime(2026, 12, 14, 13, 17, tzinfo=timezone.utc)
 
 
 # --- a fake web ----------------------------------------------------------------------
@@ -138,7 +145,7 @@ class World:
             scrape.render(url, f"{title} | Research Computing Center", text), encoding="utf-8")
         return name
 
-    def run(self, routes, robots=ROBOTS):
+    def run(self, routes, robots=ROBOTS, now=None):
         clock = Clock()
         table = {f"{HOST}/robots.txt": Response(200, robots, {"Content-Type": "text/plain"})}
         table.update(routes)
@@ -146,7 +153,8 @@ class World:
         pages = scrape.load_pages(str(self.listing))
         fetcher = scrape.Fetcher(fake, pages.hosts, sleep=clock.sleep, clock=clock)
         result = scrape.run(pages, scrape.load_manifest(str(self.manifest)), str(self.web),
-                            str(self.manifest), fetcher)
+                            str(self.manifest), fetcher,
+                            hosts=scrape.load_hosts(str(self.manifest)), now=now)
         return result, fake
 
     def files(self):
@@ -191,15 +199,42 @@ class TestTheSitemap:
         with pytest.raises(ValueError, match="entities"):
             scrape.parse_sitemap(bomb)
 
-    def test_a_sitemap_that_cannot_be_read_writes_nothing(self, world):
+    def test_a_sitemap_whose_host_is_down_holds_that_host_and_writes_none_of_it(self, world):
         world.hold(A, "Resources")
         before = world.files()
         world.list_pages([A])
-        result, _fake = world.run({SITEMAP: Response(503, "busy")})
+        result, fake = world.run({SITEMAP: Response(503, "busy"), A: page("New", TEXT)})
+        assert result.code == 0
+        assert "sitemap" in result.summary["sitemap_unavailable"]
+        assert [row["host"] for row in result.summary["hosts_down"]] == ["rcc.uchicago.edu"]
+        assert fake.count(A) == 0
+        assert world.files() == before
+
+    def test_a_sitemap_that_answers_with_something_else_writes_nothing(self, world):
+        world.hold(A, "Resources")
+        before = world.files()
+        world.list_pages([A])
+        result, _fake = world.run({SITEMAP: Response(404, "<title>Page not found</title>")})
         assert result.code == 3
         assert "sitemap" in result.summary["refused"]
         assert world.files() == before
         assert not world.manifest.exists()
+
+    def test_pages_it_listed_wait_while_it_cannot_be_read_wherever_they_live(self, world):
+        """Read as empty, an unreadable sitemap would say every page in it had left,
+        and every one of them would be removed. A page on a host that is up waits."""
+        elsewhere = f"{SUB}/access"
+        world.list_pages([A, elsewhere])
+        sub_robots = Response(200, ROBOTS, {"Content-Type": "text/plain"})
+        world.run({SITEMAP: sitemap((A, "2024"), (elsewhere, "2024")), SUB_ROBOTS: sub_robots,
+                   A: page("Resources", TEXT), elsewhere: page("Access", TEXT)})
+        files, entries = world.files(), json.loads(world.manifest.read_text())["pages"]
+        result, fake = world.run({SITEMAP: Response(503, "busy"), SUB_ROBOTS: sub_robots})
+        assert result.code == 0
+        assert fake.count(elsewhere) == 0
+        assert result.summary["removed"] == []
+        assert world.files() == files
+        assert json.loads(world.manifest.read_text())["pages"] == entries
 
     def test_a_sitemap_that_lists_nothing_writes_nothing(self, world):
         world.list_pages([A])
@@ -498,14 +533,132 @@ class TestTheCircuitBreaker:
         assert world.files() == before
 
     def test_an_outage_stops_early_instead_of_timing_out_every_page(self, world):
-        self.prepared(world)
+        """robots.txt answers and no page does: the host is down after DOWN_AFTER pages,
+        and the rest are held without being asked for."""
+        before = self.prepared(world)
         routes = self.routes()
         for url in self.URLS:
             routes[url] = requests.exceptions.ConnectTimeout("timed out")
         result, fake = world.run(routes)
-        assert result.code == 3
         tries = 1 + len(scrape.RETRY_WAITS)
-        assert sum(fake.count(url) for url in self.URLS) == 2 * tries   # then it stops
+        assert sum(fake.count(url) for url in self.URLS) == scrape.DOWN_AFTER * tries
+        assert result.code == 0
+        assert result.summary["failed"] == []
+        assert result.summary["hosts_down"][0]["pages"] == len(self.URLS)
+        assert world.files() == before
+        assert all(world.entry(url)["failures"] == 0 for url in self.URLS)
+
+
+# --- a host that is down -------------------------------------------------------------
+
+
+class TestAHostThatIsDown:
+    """A host that does not answer is down, not a set of failed pages. On 2026-12-13
+    Beagle3's and Skyway's robots.txt both timed out; two of seventeen due is more than
+    10%, the breaker refused the run, and the User Guide was held back with it."""
+
+    def prepared(self, world):
+        for url in SUB_PAGES:
+            world.hold(url, "Beagle3")
+        world.hold(A, "Resources")
+        world.list_pages([A, *SUB_PAGES] + FILLER)
+
+    def routes(self, sub_robots, text_a=TEXT):
+        table = site([(A, None)], {A: page("Resources", text_a), SUB_ROBOTS: sub_robots})
+        table.update({url: page("Beagle3", TEXT) for url in SUB_PAGES})
+        return table
+
+    def test_its_pages_are_held_and_the_other_hosts_carry_on(self, world):
+        self.prepared(world)
+        timeout = requests.exceptions.ReadTimeout("Read timed out. (read timeout=20)")
+        sub_files = {name: text for name, text in world.files().items() if "beag3" in text}
+        result, fake = world.run(self.routes(timeout, text_a=TEXT + " Updated this week."))
+        assert result.code == 0
+        assert result.summary["changed"] == [A]                 # the rest of the run landed
+        assert result.summary["failed"] == []
+        row, = result.summary["hosts_down"]
+        assert row["host"] == "beag3.rcc.uchicago.edu" and row["pages"] == len(SUB_PAGES)
+        assert "robots.txt unreachable (ReadTimeout" in row["error"]
+        assert fake.count(SUB_ROBOTS) == 1 + len(scrape.RETRY_WAITS)
+        assert sum(fake.count(url) for url in SUB_PAGES) == 0  # nothing asked of it after
+        assert {name: text for name, text in world.files().items() if "beag3" in text} \
+            == sub_files
+        assert all(world.entry(url)["failures"] == 0 for url in SUB_PAGES)
+
+    def test_a_server_error_on_robots_txt_is_the_host_down_too(self, world):
+        self.prepared(world)
+        result, fake = world.run(self.routes(Response(502, "Bad Gateway")))
+        assert result.code == 0
+        assert "HTTP 502" in result.summary["hosts_down"][0]["error"]
+        assert sum(fake.count(url) for url in SUB_PAGES) == 0
+
+    def test_a_tls_failure_on_robots_txt_holds_the_host_rather_than_failing_it(self, world):
+        self.prepared(world)
+        result, _fake = world.run(self.routes(requests.exceptions.SSLError("expired")))
+        assert result.code == 0
+        assert "TLS verification failed" in result.summary["hosts_down"][0]["error"]
+
+    def test_one_page_with_no_answer_is_that_page_failing_not_the_host(self, world):
+        world.hold(B, "Software")
+        world.list_pages([B] + FILLER)
+        result, _fake = world.run(site([(B, None)],
+                                       {B: requests.exceptions.ReadTimeout("timed out")}))
+        assert result.code == 0
+        assert result.summary["hosts_down"] == []
+        assert [row["url"] for row in result.summary["failed"]] == [B]
+        assert world.entry(B)["failures"] == 1
+
+    def test_a_page_already_failing_neither_counts_nor_resets_while_its_host_is_down(
+            self, world):
+        """The outage is not a look at the page, so the two-run rule waits for the next
+        run that can see it: a 404, the outage, a 404 removes it on the third run."""
+        self.prepared(world)
+        gone = Response(404, "<title>Page not found</title>")
+        sub_robots = Response(200, ROBOTS, {"Content-Type": "text/plain"})
+        name = scrape.get_filename(SUB_PAGES[1])
+        world.run({**self.routes(sub_robots), SUB_PAGES[1]: gone})
+        assert world.entry(SUB_PAGES[1])["failures"] == 1
+        world.run(self.routes(requests.exceptions.ConnectTimeout("timed out")))
+        assert world.entry(SUB_PAGES[1])["failures"] == 1
+        assert name in world.files()
+        world.run({**self.routes(sub_robots), SUB_PAGES[1]: gone})
+        assert name not in world.files()
+
+    def test_the_manifest_holds_since_when_and_a_fortnight_makes_it_overdue(self, world):
+        self.prepared(world)
+        down = self.routes(requests.exceptions.ConnectTimeout("timed out"))
+        first, _fake = world.run(down, now=MONDAY)
+        since = MONDAY.strftime(scrape.STAMP)
+        assert first.summary["hosts_down"][0]["since"] == since
+        assert json.loads(world.manifest.read_text())["hosts"] == {
+            "beag3.rcc.uchicago.edu": {"down_since": since}}
+        quiet = world.manifest.read_text()
+        second, _fake = world.run(down, now=MONDAY + WEEK)
+        assert world.manifest.read_text() == quiet           # nothing new to commit
+        assert (second.summary["hosts_down"][0]["days"],
+                second.summary["hosts_down"][0]["overdue"]) == (7, False)
+        third, _fake = world.run(down, now=MONDAY + 2 * WEEK)
+        assert third.summary["hosts_down"][0]["overdue"] is True
+        assert "OVERDUE" in scrape.report(third.summary)
+
+    def test_the_record_goes_when_the_host_answers_again(self, world):
+        self.prepared(world)
+        world.run(self.routes(requests.exceptions.ConnectTimeout("timed out")), now=MONDAY)
+        result, _fake = world.run(
+            self.routes(Response(200, ROBOTS, {"Content-Type": "text/plain"})),
+            now=MONDAY + WEEK)
+        assert result.summary["hosts_down"] == []
+        manifest = json.loads(world.manifest.read_text())
+        assert "hosts" not in manifest and "hosts_about" not in manifest
+
+    def test_the_report_says_which_host_and_that_its_pages_were_kept(self, world):
+        self.prepared(world)
+        result, _fake = world.run(self.routes(requests.exceptions.ReadTimeout("timed out")))
+        text = scrape.report(result.summary)
+        assert "hosts down 1" in text
+        assert "DOWN       beag3.rcc.uchicago.edu: robots.txt unreachable" in text
+        assert f"its {len(SUB_PAGES)} pages are kept as they were" in text
+        assert "REFUSED" not in text
 
 
 # --- politeness ----------------------------------------------------------------------
@@ -677,6 +830,55 @@ class TestTheRefreshScript:
         assert "not a git checkout" in done.stderr
         assert sorted(os.listdir(tmp_path)) == ["not-a-checkout", "refresh-docs.sh"]
 
+    def offline(self, tmp_path, scraper_exit):
+        """Everything --scrape needs, none of it on the network: a User Guide to clone
+        from a local repository, a `curl` that says github.com answered, and a scraper
+        that only exits with the status given."""
+        upstream = tmp_path / "upstream"
+        (upstream / "docs").mkdir(parents=True)
+        (upstream / "docs" / "index.md").write_text("# The User Guide\n")
+        git = ["git", "-C", str(upstream), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(upstream)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "docs"], check=True)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "curl").write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / "curl").chmod(0o755)
+        scraper = tmp_path / "scraper.py"
+        scraper.write_text(f"import sys\nprint('REFUSED, nothing written: a test')\n"
+                           f"sys.exit({scraper_exit})\n")
+        (tmp_path / "web").mkdir()
+        (tmp_path / "web" / "page.txt").write_text("URL: https://rcc.uchicago.edu/x\n")
+        pages = tmp_path / "web_pages.toml"
+        pages.write_text("[allow]\nurls = []\n")
+        return {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "RCC_USER_GUIDE_REMOTE": str(upstream),
+                "RCC_USER_GUIDE_REPO": str(tmp_path / "checkout"),
+                "RCC_WEB_SCRAPER": str(scraper), "RCC_WEB_PAGES": str(pages),
+                "RCC_WEB_MANIFEST": str(tmp_path / "web_manifest.json"),
+                "RCC_WEB_SUMMARY": str(tmp_path / "summary.json"),
+                "PYTHON": sys.executable}
+
+    def test_a_scraper_that_refuses_holds_back_web_and_not_the_user_guide(
+            self, script, tmp_path):
+        """2026-12-13: two subdomains timed out, the scraper refused, and the script
+        stopped before docs/, so a week of User Guide edits waited on RCC's servers."""
+        done = self.run(script, "--scrape", **self.offline(tmp_path, scraper_exit=3))
+        assert done.returncode == 3, done.stderr
+        assert (tmp_path / "docs" / "index.md").read_text() == "# The User Guide\n"
+        stamp = json.loads((tmp_path / "docs_snapshot.json").read_text())
+        assert stamp["user_guide_commit"] and stamp["docs_files"] == 1
+        assert stamp["web_refreshed_at"] is None       # web/ was not refreshed: not stamped
+        assert "web/ was NOT refreshed" in done.stdout
+
+    def test_a_scraper_that_fails_outright_still_stops_everything(self, script, tmp_path):
+        done = self.run(script, "--scrape", **self.offline(tmp_path, scraper_exit=1))
+        assert done.returncode == 1
+        assert "the scraper failed (exit 1" in done.stderr
+        assert not (tmp_path / "docs").exists()
+        assert not (tmp_path / "docs_snapshot.json").exists()
+
 
 # --- the workflow's other two tools --------------------------------------------------
 
@@ -761,3 +963,72 @@ class TestThePullRequest:
         _title, message, body = report.build(str(tmp_path), stamp, "2026-10-10")
         assert "Nothing recorded in `evals/corpus_baseline.json` moved." in body
         assert "Re-measured" not in message
+
+    def summary(self, directory, **fields):
+        path = directory / "web-summary.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
+
+    def test_a_host_that_was_down_is_named_with_its_pages_kept(self, tmp_path):
+        stamp = self.write(tmp_path, "ruff success\n")
+        self.summary(tmp_path, hosts_down=[{
+            "host": "beag3.rcc.uchicago.edu", "error": "robots.txt unreachable (ReadTimeout)",
+            "since": "2026-12-13T05:13:48Z", "days": 0, "overdue": False, "pages": 6}])
+        title, message, body = report.build(str(tmp_path), stamp, "2026-12-13")
+        assert title.endswith("web 0 added, 1 changed, 1 removed, 0 failed, 1 host down")
+        assert "1 host down, pages kept as they were: beag3.rcc.uchicago.edu." in message
+        assert ("- beag3.rcc.uchicago.edu: robots.txt unreachable (ReadTimeout); 6 pages, "
+                "down since 2026-12-13T05:13:48Z") in body
+        assert "overdue" not in body
+
+    def test_a_host_down_a_fortnight_is_called_overdue(self, tmp_path):
+        stamp = self.write(tmp_path, "ruff success\n")
+        self.summary(tmp_path, hosts_down=[{
+            "host": "vislab.rcc.uchicago.edu", "error": "robots.txt unreachable (HTTP 502)",
+            "since": "2026-11-29T13:20:00Z", "days": 14, "overdue": True, "pages": 3}])
+        _title, _message, body = report.build(str(tmp_path), stamp, "2026-12-13")
+        assert "**14 days: overdue**" in body
+
+    def test_the_last_step_warns_for_a_host_down_and_fails_once_it_is_overdue(self, tmp_path):
+        row = {"host": "beag3.rcc.uchicago.edu", "error": "robots.txt unreachable (ReadTimeout)",
+               "since": "2026-12-13T05:13:48Z", "days": 7, "overdue": False, "pages": 6}
+        (tmp_path / "web-summary.json").write_text(json.dumps({"hosts_down": [row]}))
+        commands, summary, fail = report.website(str(tmp_path))
+        assert commands == ["::warning title=beag3.rcc.uchicago.edu is down::"
+                            "beag3.rcc.uchicago.edu: robots.txt unreachable (ReadTimeout). "
+                            "Its 6 pages in web/ are kept as they were; down since "
+                            "2026-12-13T05:13:48Z, 7 days."]
+        assert summary[0] == "### Hosts the website refresh could not reach"
+        assert fail is False
+        (tmp_path / "web-summary.json").write_text(json.dumps(
+            {"hosts_down": [{**row, "days": 14, "overdue": True}]}))
+        commands, _summary, fail = report.website(str(tmp_path))
+        assert commands[0].startswith("::error title=beag3.rcc.uchicago.edu down for 14 days::")
+        assert fail is True
+
+    def test_the_last_step_fails_a_refused_scrape_and_escapes_its_percent(self, tmp_path):
+        (tmp_path / "web-summary.json").write_text(json.dumps(
+            {"refused": "3 of the 17 fetches due have failed, more than 10%", "hosts_down": []}))
+        commands, summary, fail = report.website(str(tmp_path))
+        assert commands == ["::error title=web/ was not refreshed::The scraper refused to "
+                            "write: 3 of the 17 fetches due have failed, more than 10%25. "
+                            "docs/ was refreshed without it."]
+        assert "### web/ was not refreshed" in summary and fail is True
+
+    def test_the_last_step_says_nothing_when_the_website_did_everything(self, tmp_path):
+        (tmp_path / "web-summary.json").write_text(json.dumps({"hosts_down": [], "refused": ""}))
+        assert report.website(str(tmp_path)) == ([], [], False)
+        script = os.path.join(ROOT, "tools", "refresh_report.py")
+        done = subprocess.run([sys.executable, script, str(tmp_path), "--website"],
+                              capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "GITHUB_STEP_SUMMARY": ""})
+        assert done.returncode == 0 and "did everything" in done.stdout
+
+    def test_a_refused_scrape_says_web_was_not_refreshed(self, tmp_path):
+        stamp = self.write(tmp_path, "ruff success\npytest success\n")
+        self.summary(tmp_path, refused="3 of the 17 fetches due have failed, more than 10%")
+        title, message, body = report.build(str(tmp_path), stamp, "2026-12-13")
+        assert title == "Corpus refresh 2026-12-13: User Guide f5676ad..1a2b3c4, web not refreshed"
+        assert "Website: not refreshed, the scraper refused to write: 3 of the 17" in message
+        assert "| web/ | not refreshed |" in body
+        assert "**web/ was not refreshed.**" in body
+        assert "**Merging**" in body        # the User Guide still lands on its own guards

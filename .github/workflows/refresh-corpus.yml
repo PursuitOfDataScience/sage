@@ -10,6 +10,15 @@
 #   anything else          the pull request stays open with the label
 #                          corpus-refresh-needs-review, and the run fails
 #
+# The website never holds back the User Guide. A host that does not answer has its
+# pages held exactly as they were and the run carries on without it; that is a warning
+# while RCC has time to bring the host back, and an error once the scraper calls it
+# overdue (DOWN_DAYS in tools/rcc-web-scrape.py). A scrape whose breaker trips leaves
+# web/ alone and docs/ lands anyway, and the run fails for a person to look at the
+# website. Both are said by the last step, which runs after anything has merged, so
+# neither can stop a merge. Until 2026-12-13 either one stopped the whole refresh: two
+# subdomains timing out kept a week of User Guide edits out of the corpus.
+#
 # What the documents decide is re-measured, not guarded. Which pages are empty, which
 # sections repeat and which pages their own title cannot find are findings about the
 # documents, and tests/test_corpus_health.py holds them to evals/corpus_baseline.json.
@@ -120,11 +129,11 @@ jobs:
     # ordinary week, where only the pages without a sitemap date are due, about two.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -143,11 +152,16 @@ jobs:
           git show HEAD:docs_snapshot.json > /tmp/refresh/stamp-before.json
           python tools/metrics.py --save /tmp/before.json
 
+      # Exit 3 is docs/ refreshed and web/ refused by the scraper's breaker: the run
+      # carries on with docs/ alone, and the last step says why web/ did not move.
       - name: Refresh docs/ and web/
         id: refresh
         env:
           RCC_WEB_SUMMARY: /tmp/refresh/web-summary.json
-        run: ./refresh-docs.sh --scrape
+        run: |
+          status=0
+          ./refresh-docs.sh --scrape || status=$?
+          [ "$status" -eq 0 ] || [ "$status" -eq 3 ] || exit "$status"
 
       - name: Say why the refresh stopped
         if: ${{ failure() && steps.refresh.outcome == 'failure' }}
@@ -318,3 +332,11 @@ jobs:
           gh pr comment "$URL" --body "Not merged: a guard failed, or main moved while the refresh ran. It runs again by itself the next time CI passes on main. The run: $RUN"
           echo "::error title=Corpus refresh needs review::$URL is open with the label $LABEL."
           exit 1
+
+      # Last, so nothing here can stop a merge. A host down is a warning until the scraper
+      # calls it overdue, then an error: by then it is a person's call whether the host is
+      # coming back or its pages should leave web_pages.toml. A refused scrape is always an
+      # error, because the breaker only trips on something a person has to judge.
+      - name: What the website refresh could not do
+        if: ${{ !cancelled() && steps.refresh.outcome == 'success' }}
+        run: python tools/refresh_report.py /tmp/refresh --website
