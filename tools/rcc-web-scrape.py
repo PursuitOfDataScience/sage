@@ -29,6 +29,14 @@ What a fetch can come to:
   in a row. A page that has always been that short stays a page when it changes.
 * A timeout or a 5xx: retried twice with growing waits, then a failure. The file is
   kept however long that lasts, because a server having a bad week is not a page gone.
+* No answer from the host, or only server errors, even after the retries: held. Its
+  robots.txt or its sitemap getting that, or two of its pages in a row, means the host
+  is down rather than its pages, so every page on it is left exactly as it was, file
+  and manifest entry both, and the run carries on with the other hosts. A sitemap that
+  cannot be read holds every page it listed last time too, wherever it lives, since
+  nothing can say whether those changed or left. The manifest records since when
+  each host has been down, and once that is DOWN_DAYS ago the summary calls the host
+  overdue: the point at which a person decides whether it is coming back.
 * A redirect: followed by hand, at most five hops, so robots.txt and the crawl delay
   apply to every hop and the final URL can be recorded. Two listed URLs that land on
   one page keep one file. A redirect off the listed hosts is a failure, not content.
@@ -39,9 +47,13 @@ not on the list or is denied in it.
 The circuit breaker: if more than 10% of this run's fetches fail, or the total text in
 `web/` would shrink by more than 20%, nothing is written (neither `web/` nor the
 manifest) and the exit status is 3, with the reason printed. So does a sitemap that
-cannot be read, and a run that outlives its time budget. A site outage or a redesign
-must never replace a good snapshot. A page that already failed last run is not counted
-again, or the breaker would block the second run the two-run rule needs.
+answers with something that is not a sitemap, and a run that outlives its time budget.
+A site outage or a redesign must never replace a good snapshot. A page that already
+failed last run is not counted again, or the breaker would block the second run the
+two-run rule needs. A held page is not a failure at all: a host that is down writes
+nothing of its own, so it has nothing to veto. Counting it once did: on 2026-12-13
+two of the four subdomains stopped answering, their pages were two of the seventeen
+fetches due, and the refusal held back the User Guide along with them.
 
 Polite by construction: robots.txt is read for each host and obeyed, Disallow and
 Crawl-delay both (rcc.uchicago.edu asks for 10 seconds, and a host that names no delay
@@ -85,10 +97,13 @@ MAX_FAILED = 0.10            # the breaker: the share of this run's fetches that
 MAX_SHRINK = 0.20            # and the share of web/'s text a run may take away
 BUDGET = 20 * 60             # seconds; the workflow's job has 30 minutes in all
 MAX_SITEMAPS = 20            # documents, counting the children of a sitemap index
+DOWN_AFTER = 2               # page fetches in a row with no answer before a host is down
+DOWN_DAYS = 14               # days down before the summary calls a host overdue
 
 RULE = "=" * 80
 BLOCKED = "disallowed by robots.txt"
 OFF_SITE = "redirected off the listed hosts"
+HOST_DOWN = "host down"
 FAILED_KINDS = ("dead", "transient")
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _RETRY_ERRORS = (
@@ -552,26 +567,47 @@ def load_pages(path: str) -> Pages:
     return Pages(sitemaps=sitemaps, listed=listed, allowed=set(keys), denied=denied)
 
 
-def load_manifest(path: str) -> dict[str, dict]:
-    """Per-page state from the last run, by URL. No file yet: every page is new."""
+def _read_manifest(path: str) -> dict | None:
     if not os.path.exists(path):
-        return {}
+        return None
     try:
         with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+            return json.load(handle)
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
+
+
+def load_manifest(path: str) -> dict[str, dict]:
+    """Per-page state from the last run, by URL. No file yet: every page is new."""
+    data = _read_manifest(path)
+    if data is None:
+        return {}
     pages = data.get("pages") if isinstance(data, dict) else None
     if not isinstance(pages, dict) or not all(isinstance(row, dict) for row in pages.values()):
         raise ConfigError(f'{path}: expected {{"pages": {{url: {{...}}}}}}')
     return pages
 
 
-def dump_manifest(pages: dict[str, dict]) -> str:
+def load_hosts(path: str) -> dict[str, dict]:
+    """The hosts the last run found down, and since when. None recorded: none down."""
+    data = _read_manifest(path)
+    hosts = data.get("hosts", {}) if isinstance(data, dict) else {}
+    if not isinstance(hosts, dict) or not all(isinstance(row, dict) for row in hosts.values()):
+        raise ConfigError(f'{path}: expected "hosts" to be {{host: {{"down_since": ...}}}}')
+    return hosts
+
+
+def dump_manifest(pages: dict[str, dict], hosts: dict[str, dict] | None = None) -> str:
     about = ("Per-page state for tools/rcc-web-scrape.py: the sitemap lastmod and the "
              "sha256 of the file each page was last written as, its consecutive failed "
              "runs, and where its URL landed. Written by the weekly refresh.")
-    return json.dumps({"about": about, "pages": pages}, indent=2, sort_keys=True) + "\n"
+    data: dict = {"about": about, "pages": pages}
+    if hosts:
+        # Only while a host is down, so a manifest with none is what it always was.
+        data["hosts"] = hosts
+        data["hosts_about"] = ("Hosts the last run could not reach, and since when: their "
+                               "pages are held as they were until they answer again.")
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
 
 
 # --- fetching ----------------------------------------------------------------------
@@ -583,6 +619,10 @@ class Fetcher:
     Per host: robots.txt first, then its Crawl-delay (at least MIN_DELAY) between any
     two requests, counted from the end of the last one. Redirects are followed by hand
     so that robots.txt and the delay apply to each hop, and only to listed hosts.
+
+    A host that gives no answer is down for the rest of the run, and is asked nothing
+    more: `down` says why, and `misses` counts the requests in a row it has given no
+    answer to, a request that was retried counting once.
     """
 
     def __init__(self, session, hosts: Iterable[str], *,
@@ -600,6 +640,8 @@ class Fetcher:
         self.delays: dict[str, float] = {}
         self.last: dict[str, float] = {}
         self.holds: dict[str, float] = {}
+        self.down: dict[str, str] = {}      # host -> why it is down for the rest of the run
+        self.misses: dict[str, int] = {}    # host -> requests in a row it did not answer
         self.requests = 0
 
     def _pace(self, host: str) -> None:
@@ -633,9 +675,11 @@ class Fetcher:
                     error, retry = f"HTTP {response.status_code}", True
             self.last[host] = self.clock()
             if not retry:
+                self.misses[host] = 0
                 return response, ""
             if attempt < len(self.retry_waits):
                 self.holds[host] = self.retry_waits[attempt]
+        self.misses[host] = self.misses.get(host, 0) + 1
         return response, error
 
     def _rules(self, host: str) -> RobotFileParser | str:
@@ -660,12 +704,18 @@ class Fetcher:
             # None for a parser that never read a file, as with the two cases above.
             delay = rules.crawl_delay(USER_AGENT)
             self.delays[host] = max(self.min_delay, float(delay or 0))
+        else:
+            # Nothing on a host can be fetched without its rules, so a robots.txt that
+            # cannot be read is the host down, whatever the reason.
+            self.down[host] = rules
         self.robots[host] = rules
         return rules
 
-    def get(self, url: str, *, robots: bool = True):
+    def get(self, url: str, *, robots: bool = True, down_after: int = DOWN_AFTER):
         """(response, error, final URL). `error` is "" when a response came back that
-        was not a redirect; the caller judges its status."""
+        was not a redirect; the caller judges its status. It starts with HOST_DOWN when
+        the host is down, which this request may have just shown: `down_after` misses
+        in a row on a host take it down."""
         current = url
         for _hop in range(MAX_REDIRECTS + 1):
             if urlparse(current).scheme != "https":
@@ -674,13 +724,22 @@ class Fetcher:
             if robots:
                 if host not in self.hosts:
                     return None, f"{OFF_SITE}, to {current}", current
+                if host in self.down:
+                    return None, f"{HOST_DOWN}: {self.down[host]}", current
                 rules = self._rules(host)
                 if isinstance(rules, str):
-                    return None, rules, current
+                    return None, f"{HOST_DOWN}: {rules}", current
                 if not rules.can_fetch(USER_AGENT, current):
                     return None, BLOCKED, current
             response, error = self._request(current)
             if error or response is None:
+                misses = self.misses.get(host, 0)
+                if robots and misses >= down_after:
+                    path = urlparse(current).path or "/"
+                    self.down[host] = (f"{path} unreachable ({error})" if misses == 1 else
+                                       f"{misses} requests in a row unreachable, the last "
+                                       f"{path} ({error})")
+                    return response, f"{HOST_DOWN}: {self.down[host]}", current
                 return response, error, current
             if response.status_code not in _REDIRECT_CODES:
                 return response, "", current
@@ -709,7 +768,7 @@ def decode(response) -> str:
 class Outcome:
     """What one page's fetch came to."""
 
-    kind: str                 # "ok", "dead", "transient" or "blocked"
+    kind: str                 # "ok", "dead", "transient", "blocked" or "held"
     error: str = ""
     status: int | None = None
     final_url: str = ""
@@ -727,6 +786,8 @@ def fetch_page(fetcher: Fetcher, page: Page, existing: str | None = None,
     trailing-slash form, and asking for that form directly saves a request a page."""
     response, error, final = fetcher.get(start or page.url)
     status = getattr(response, "status_code", None)
+    if error.startswith(HOST_DOWN):
+        return Outcome("held", error, status, final)
     if error == BLOCKED:
         return Outcome("blocked", error, status, final)
     if error:
@@ -762,6 +823,10 @@ def fetch_page(fetcher: Fetcher, page: Page, existing: str | None = None,
 
 class SitemapError(Exception):
     pass
+
+
+class SitemapUnavailable(SitemapError):
+    """The sitemap's host is down, which holds pages rather than refusing the run."""
 
 
 def _local(tag: str) -> str:
@@ -801,7 +866,11 @@ def read_sitemaps(fetcher: Fetcher, urls: list[str]) -> dict[str, tuple[str, str
         seen.add(url)
         if len(seen) > MAX_SITEMAPS:
             raise SitemapError(f"more than {MAX_SITEMAPS} sitemap documents")
-        response, error, _final = fetcher.get(url)
+        # One miss is enough here: a sitemap that cannot be read leaves nothing to judge
+        # its host's pages by, so trying its pages one by one would only cost timeouts.
+        response, error, _final = fetcher.get(url, down_after=1)
+        if error.startswith(HOST_DOWN):
+            raise SitemapUnavailable(f"{url}: {error}")
         if error or response is None:
             raise SitemapError(f"{url}: {error}")
         if response.status_code != 200:
@@ -828,6 +897,7 @@ class Result:
     writes: dict[str, str] = field(default_factory=dict)    # file -> content
     removals: dict[str, str] = field(default_factory=dict)  # file -> why
     manifest: dict[str, dict] = field(default_factory=dict)
+    hosts: dict[str, dict] = field(default_factory=dict)     # host -> since when it is down
 
 
 def read_tree(out: str) -> dict[str, str]:
@@ -854,29 +924,37 @@ def interleave(due: list[tuple[Page, str]]) -> list[tuple[Page, str]]:
     return order
 
 
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(STAMP)
 
 
 def _log(message: str) -> None:
     print(message, flush=True)
 
 
-def plan(pages: Pages, manifest: dict[str, dict], sitemap: dict, current: dict[str, str]):
-    """Which pages are due, which files go without a fetch, and each page's entry."""
+def plan(pages: Pages, manifest: dict[str, dict], sitemap: dict | None,
+         current: dict[str, str]):
+    """Which pages are due, which files go without a fetch, and each page's entry.
+
+    `sitemap` is None when it could not be read. A page it listed last time then waits,
+    entry and all: whether it changed, or left the sitemap, is exactly what is unknown,
+    and reading an absent sitemap as an empty one would remove every such page."""
     entries: dict[str, dict] = {}
     due: list[tuple[Page, str]] = []
     removals: dict[str, str] = {}
     stale: list[str] = []
     for page in pages.listed:
         old = manifest.get(page.url) or {}
-        listed = sitemap.get(page.key)
+        listed = sitemap.get(page.key) if sitemap is not None else None
         lastmod = listed[1] if listed else None
         existing = current.get(page.file)
         was_listed = bool(old.get("in_sitemap"))
         entry = {
             "file": page.file,
-            "in_sitemap": listed is not None,
+            "in_sitemap": listed is not None if sitemap is not None else was_listed,
             "lastmod": old.get("lastmod"),
             "sha256": old.get("sha256") if old else digest(existing),
             "failures": int(old.get("failures") or 0),
@@ -893,6 +971,8 @@ def plan(pages: Pages, manifest: dict[str, dict], sitemap: dict, current: dict[s
                 reason = "changed in the sitemap since it was removed"
             else:
                 stale.append(page.url)
+        elif was_listed and sitemap is None:
+            pass
         elif was_listed and not listed:
             entry.update(removed="left the sitemap", sha256=None)
             if existing is not None:
@@ -912,30 +992,66 @@ def plan(pages: Pages, manifest: dict[str, dict], sitemap: dict, current: dict[s
     return entries, due, removals, stale
 
 
+def host_records(fetcher: Fetcher, pages: Pages, before: dict[str, dict],
+                 moment: datetime) -> tuple[dict[str, dict], list[dict]]:
+    """The manifest's record of down hosts after this run, and the summary's rows.
+
+    A host that is down keeps the moment it was first found down, or starts one now. A
+    host this run reached loses its record, and so does one no longer listed; one it
+    never asked anything (none of its pages due) keeps what it had."""
+    records: dict[str, dict] = {}
+    rows: list[dict] = []
+    for host, why in sorted(fetcher.down.items()):
+        since = str((before.get(host) or {}).get("down_since") or "")
+        try:
+            days = (moment - datetime.strptime(since, STAMP).replace(tzinfo=timezone.utc)).days
+        except ValueError:
+            since, days = moment.strftime(STAMP), 0
+        records[host] = {"down_since": since}
+        rows.append({"host": host, "error": why, "since": since, "days": days,
+                     "overdue": days >= DOWN_DAYS,
+                     "pages": sum(1 for page in pages.listed if page.host == host)})
+    for host, record in before.items():
+        if host in pages.hosts and host not in fetcher.down and host not in fetcher.last:
+            records[host] = record
+    return records, rows
+
+
 def refresh(pages: Pages, manifest: dict[str, dict], out: str, fetcher: Fetcher, *,
-            budget: float = BUDGET) -> Result:
-    """Work out one run without writing anything. `apply` writes it."""
+            budget: float = BUDGET, hosts: dict[str, dict] | None = None,
+            now: datetime | None = None) -> Result:
+    """Work out one run without writing anything. `apply` writes it.
+
+    `hosts` is the manifest's record of the hosts the last run found down, and `now`
+    the moment their days down are counted to (the wall clock unless a test says)."""
     started = fetcher.clock()
+    moment = now or datetime.now(timezone.utc)
+    was_down = hosts or {}
     summary: dict = {
         "started_at": _now(), "refused": "", "listed": len(pages.listed),
-        "sitemap_urls": 0, "fetched": 0, "unchanged": 0, "not_due": 0,
-        "added": [], "changed": [], "removed": [], "failed": [], "blocked": [],
-        "redirected": [], "available_not_included": [], "stale_listing": [],
-        "manifest_changed": False, "requests": 0, "seconds": 0.0,
+        "sitemap_urls": 0, "sitemap_unavailable": "", "fetched": 0, "unchanged": 0,
+        "not_due": 0, "added": [], "changed": [], "removed": [], "failed": [],
+        "blocked": [], "hosts_down": [], "redirected": [], "available_not_included": [],
+        "stale_listing": [], "manifest_changed": False, "requests": 0, "seconds": 0.0,
     }
 
     def refuse(why: str) -> Result:
         summary.update(refused=why, requests=fetcher.requests,
-                       seconds=round(fetcher.clock() - started, 1))
+                       seconds=round(fetcher.clock() - started, 1),
+                       hosts_down=host_records(fetcher, pages, was_down, moment)[1])
         return Result(3, summary)
 
+    sitemap: dict | None
     try:
         sitemap = read_sitemaps(fetcher, pages.sitemaps)
+    except SitemapUnavailable as exc:
+        sitemap = None
+        summary["sitemap_unavailable"] = str(exc)
     except SitemapError as exc:
         return refuse(f"could not read the sitemap: {exc}")
-    summary["sitemap_urls"] = len(sitemap)
+    summary["sitemap_urls"] = len(sitemap or {})
     summary["available_not_included"] = sorted(
-        loc for key, (loc, _lastmod) in sitemap.items()
+        loc for key, (loc, _lastmod) in (sitemap or {}).items()
         if key not in pages.allowed and key not in pages.denied
     )
 
@@ -947,9 +1063,17 @@ def refresh(pages: Pages, manifest: dict[str, dict], out: str, fetcher: Fetcher,
     order = interleave(due)
     outcomes: dict[str, Outcome] = {}
     failing: list[dict] = []
+    # Per host, its fetches in a row that got no answer, not yet counted: they are the
+    # page failing if the host answers its next request, and the host going down if it
+    # does not, which holds them with the rest of its pages.
+    unanswered: dict[str, list[tuple[str, dict | None]]] = {}
+
+    def fetched() -> int:
+        return sum(1 for outcome in outcomes.values() if outcome.kind != "held")
+
     for number, (page, reason) in enumerate(order, 1):
         if fetcher.clock() - started > budget:
-            summary.update(fetched=number - 1, failed=failing)
+            summary.update(fetched=fetched(), failed=failing)
             return refuse(f"ran out of time: {number - 1} of {len(order)} pages fetched "
                           f"in {budget:.0f}s")
         landed = entries[page.url]["final_url"]
@@ -963,22 +1087,40 @@ def refresh(pages: Pages, manifest: dict[str, dict], out: str, fetcher: Fetcher,
         # The breaker counts NEW failures. A page failing again after failing last run
         # is the second look the two-run rule is waiting for, not news of an outage;
         # counting it would let the breaker veto the very run that removes a dead page,
-        # every week, whenever little else is due. An outage still trips it every
-        # week: a refused run records nothing, so its failures stay new.
-        if outcome.kind in FAILED_KINDS and not entries[page.url]["failures"]:
-            failing.append({"url": page.url, "error": outcome.error})
-        # Past this many the breaker trips whatever the rest do, so a site that is down
-        # costs a few timeouts rather than the whole list's worth.
+        # every week, whenever little else is due. A host that is down is not counted
+        # at all: its pages are held, not failed, and it writes nothing to veto.
+        row = ({"url": page.url, "error": outcome.error}
+               if outcome.kind in FAILED_KINDS and not entries[page.url]["failures"]
+               else None)
+        if outcome.kind == "held":
+            for url, _row in unanswered.pop(page.host, []):
+                outcomes[url] = Outcome("held", outcome.error)
+                _log(f"   {url} is held too: it was {page.host} going down")
+        elif outcome.kind == "transient" and fetcher.misses.get(page.host):
+            unanswered.setdefault(page.host, []).append((page.url, row))
+        elif outcome.kind != "blocked":   # an answer, so what went unanswered was the page
+            failing.extend(early for _url, early in unanswered.pop(page.host, []) if early)
+            if row:
+                failing.append(row)
+        # Past this many the breaker trips whatever the rest do, so a redesign that
+        # answers every page with a 404 costs a few fetches, not the whole list's worth.
         if len(failing) > MAX_FAILED * len(order):
-            summary.update(fetched=number, failed=failing)
+            summary.update(fetched=fetched(), failed=failing)
             return refuse(f"{len(failing)} of the {len(order)} fetches due have failed, "
                           f"more than {MAX_FAILED:.0%}; stopped after {number}")
+    failing.extend(row for rows in unanswered.values() for _url, row in rows if row)
+    if len(failing) > MAX_FAILED * len(order):
+        summary.update(fetched=fetched(), failed=failing)
+        return refuse(f"{len(failing)} of the {len(order)} fetches due have failed, "
+                      f"more than {MAX_FAILED:.0%}")
 
     writes: dict[str, str] = {}
     for page, _reason in order:
         outcome, entry = outcomes[page.url], entries[page.url]
+        if outcome.kind == "held":
+            continue   # its host is down: the file and the entry stay as they were
         existing = current.get(page.file)
-        listed = sitemap.get(page.key)
+        listed = sitemap.get(page.key) if sitemap is not None else None
         if outcome.final_url and page_key(outcome.final_url) != page.key:
             summary["redirected"].append({"url": page.url, "final_url": outcome.final_url})
         if outcome.kind == "ok":
@@ -1037,7 +1179,7 @@ def refresh(pages: Pages, manifest: dict[str, dict], out: str, fetcher: Fetcher,
             projected.pop(name, None)
 
     # The failure half of the breaker ran during the fetches; this is the other half.
-    summary["fetched"] = len(order)
+    summary["fetched"] = fetched()
     before = sum(len(body_of(content)) for content in current.values())
     after = sum(len(body_of(content)) for content in projected.values())
     if before and after < (1 - MAX_SHRINK) * before:
@@ -1051,10 +1193,11 @@ def refresh(pages: Pages, manifest: dict[str, dict], out: str, fetcher: Fetcher,
         {"file": name, "url": by_file.get(name) or url_of(current[name]), "reason": why}
         for name, why in sorted(removals.items()) if name in current
     ]
+    records, summary["hosts_down"] = host_records(fetcher, pages, was_down, moment)
     summary.update(requests=fetcher.requests, seconds=round(fetcher.clock() - started, 1))
     new_manifest = {page.url: entries[page.url] for page in pages.listed}
     return Result(0, summary, writes, {k: v for k, v in removals.items() if k in current},
-                  new_manifest)
+                  new_manifest, records)
 
 
 def _write(path: str, text: str) -> None:
@@ -1071,7 +1214,7 @@ def apply(result: Result, out: str, manifest_path: str) -> None:
         _write(os.path.join(out, name), content)
     for name in result.removals:
         os.remove(os.path.join(out, name))
-    text = dump_manifest(result.manifest)
+    text = dump_manifest(result.manifest, result.hosts)
     try:
         with open(manifest_path, encoding="utf-8") as handle:
             unchanged = handle.read() == text
@@ -1083,8 +1226,9 @@ def apply(result: Result, out: str, manifest_path: str) -> None:
 
 
 def run(pages: Pages, manifest: dict[str, dict], out: str, manifest_path: str,
-        fetcher: Fetcher, *, budget: float = BUDGET) -> Result:
-    result = refresh(pages, manifest, out, fetcher, budget=budget)
+        fetcher: Fetcher, *, budget: float = BUDGET, hosts: dict[str, dict] | None = None,
+        now: datetime | None = None) -> Result:
+    result = refresh(pages, manifest, out, fetcher, budget=budget, hosts=hosts, now=now)
     if result.code == 0:
         apply(result, out, manifest_path)
     result.summary["finished_at"] = _now()
@@ -1097,7 +1241,8 @@ def report(summary: dict) -> str:
         f"{summary['fetched']} fetched, {summary['not_due']} not due",
         f"   added {len(summary['added'])}   changed {len(summary['changed'])}   "
         f"removed {len(summary['removed'])}   failed {len(summary['failed'])}   "
-        f"unchanged {summary['unchanged']}   blocked {len(summary['blocked'])}",
+        f"unchanged {summary['unchanged']}   blocked {len(summary['blocked'])}   "
+        f"hosts down {len(summary['hosts_down'])}",
     ]
     lines += [f"   added      {url}" for url in summary["added"]]
     lines += [f"   changed    {url}" for url in summary["changed"]]
@@ -1106,6 +1251,14 @@ def report(summary: dict) -> str:
               + (f" (run {row['runs']}, file {row['file']})" if "runs" in row else "")
               for row in summary["failed"]]
     lines += [f"   blocked    {url}" for url in summary["blocked"]]
+    lines += [f"   DOWN       {row['host']}: {row['error']}; its {row['pages']} pages are "
+              f"kept as they were. Down since {row['since']}"
+              + (f", {row['days']} days: OVERDUE, decide whether it is coming back"
+                 if row["overdue"] else "")
+              for row in summary["hosts_down"]]
+    if summary["sitemap_unavailable"]:
+        lines.append("   sitemap    unavailable, so the pages it listed wait: "
+                     + summary["sitemap_unavailable"])
     lines += [f"   redirected {row['url']} -> {row['final_url']}" for row in summary["redirected"]]
     lines += [f"   stale      {url} is listed and its file is gone" for url in summary["stale_listing"]]
     if summary["available_not_included"]:
@@ -1142,12 +1295,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         pages = load_pages(args.pages)
         manifest = load_manifest(args.manifest)
+        hosts = load_hosts(args.manifest)
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     fetcher = Fetcher(make_session(), pages.hosts)
-    result = run(pages, manifest, args.out, args.manifest, fetcher, budget=args.budget)
+    result = run(pages, manifest, args.out, args.manifest, fetcher, budget=args.budget,
+                 hosts=hosts)
     print(report(result.summary), flush=True)
     if args.summary:
         os.makedirs(os.path.dirname(os.path.abspath(args.summary)), exist_ok=True)

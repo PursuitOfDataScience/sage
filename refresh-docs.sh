@@ -21,6 +21,17 @@
 # up before anything is overwritten. Needs outbound internet, which RCC compute and
 # login nodes do not have.
 #
+# One exception, with its own exit status: when the scraper's breaker trips (its exit
+# 3), web/ and the manifest are left exactly as they were, docs/ is still synced and
+# stamped, and this exits 3. The website and the User Guide are separate sources, and
+# a reason to look at the one is no reason to hold back the other: on 2026-12-13 two
+# RCC subdomains timing out kept a week of User Guide edits out of the corpus. The
+# stamp's web fields stay those of the last scrape that wrote, so it never calls a web/
+# fresh that was not refreshed.
+#
+# Exit status: 0 done; 3 docs/ done and web/ refused by the scraper; anything else
+# failed, with nothing synced or stamped (or, without --scrape, the mirror missing).
+#
 # docs_snapshot.json is rewritten only when something changed (docs/, web/,
 # web_manifest.json, or the upstream commit), so a quiet week leaves the tree clean and
 # the workflow has nothing to commit. Fields: refreshed_at, user_guide_commit,
@@ -48,6 +59,7 @@ PYTHON="${PYTHON:-python3}"
 STAMP="$APP_DIR/docs_snapshot.json"
 KEEP_BACKUPS=5
 DO_SCRAPE=0
+WEB_REFUSED=0
 case "${1:-}" in
     "")         ;;
     --scrape)   DO_SCRAPE=1 ;;
@@ -161,13 +173,19 @@ web_before=$(digest "$APP_DIR/web")
 manifest_before=$(digest "$MANIFEST")
 
 # 4. Website, in place. The scraper writes web/ and the manifest together or not at all,
-#    so stopping here leaves both as they were.
+#    so a refusal leaves both as they were and the User Guide carries on without them.
 if [ "$DO_SCRAPE" -eq 1 ]; then
     log "Website: refresh web/ from the pages in ${PAGES#"$APP_DIR"/}"
     mkdir -p "$(dirname "$SUMMARY")" || die "cannot create $(dirname "$SUMMARY")."
     rm -f "$SUMMARY"
-    "$PYTHON" "$SCRAPER" "$APP_DIR/web" --pages "$PAGES" --manifest "$MANIFEST" --summary "$SUMMARY" \
-        || die "the scraper failed or refused to write (see above); web/, the manifest and docs/ are unchanged."
+    "$PYTHON" "$SCRAPER" "$APP_DIR/web" --pages "$PAGES" --manifest "$MANIFEST" --summary "$SUMMARY"
+    status=$?
+    if [ "$status" -eq 3 ]; then
+        warn "the scraper refused to write (see above): web/ and the manifest are unchanged, and docs/ is refreshed without them."
+        WEB_REFUSED=1
+    elif [ "$status" -ne 0 ]; then
+        die "the scraper failed (exit $status, see above); web/, the manifest and docs/ are unchanged."
+    fi
 fi
 
 # 5. docs/ from the User Guide checkout.
@@ -193,7 +211,7 @@ changed=0
 [ "$(digest "$APP_DIR/docs")" = "$docs_before" ] || changed=1
 [ "$(digest "$APP_DIR/web")" = "$web_before" ] || changed=1
 [ "$(digest "$MANIFEST")" = "$manifest_before" ] || changed=1
-"$PYTHON" - "$STAMP" "$SUMMARY" "$ug_commit" "$changed" "$DO_SCRAPE" \
+"$PYTHON" - "$STAMP" "$SUMMARY" "$ug_commit" "$changed" "$((DO_SCRAPE && !WEB_REFUSED))" \
     "$(date '+%Y-%m-%d %H:%M %Z')" \
     "$(find "$APP_DIR/docs" -name '*.md' | wc -l)" \
     "$(find "$APP_DIR/web" -name '*.txt' 2>/dev/null | wc -l)" <<'PY' || die "could not write $STAMP."
@@ -240,6 +258,10 @@ print(json.dumps(stamp, indent=2))
 PY
 
 log "Done"
+if [ "$WEB_REFUSED" -ne 0 ]; then
+    echo "docs/ refreshed. web/ was NOT refreshed: the scraper refused to write (see above)."
+    exit 3
+fi
 if [ "$fail" -ne 0 ]; then
     echo "Completed WITH WARNINGS: see messages above."
     exit 1

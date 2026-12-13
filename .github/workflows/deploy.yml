@@ -38,7 +38,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       github.event.workflow_run.conclusion == 'success'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
@@ -46,12 +46,12 @@ jobs:
       # this run; Google trades it for a ~1h access token, and the provider's
       # attribute condition means only this repository can make that trade.
       - id: auth
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: projects/48371073389/locations/global/workloadIdentityPools/github/providers/github
           service_account: sage-deployer@sage-rcc-8dbf5f.iam.gserviceaccount.com
 
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ env.PROJECT_ID }}
 

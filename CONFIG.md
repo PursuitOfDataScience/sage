@@ -419,7 +419,13 @@ the pages [`web_pages.toml`](web_pages.toml) lists, and of those only the ones t
 says changed or that have no sitemap date; it obeys robots.txt and its 10-second crawl
 delay, and keeps per-page state in `web_manifest.json`. A page is removed after two failed
 runs in a row, or once it leaves the sitemap. If more than 10% of a run's fetches fail, or
-`web/` would lose more than a fifth of its text, it writes nothing and exits nonzero. A
+`web/` would lose more than a fifth of its text, it writes nothing and exits 3, and
+`refresh-docs.sh` still syncs `docs/` and then exits 3 itself: the website never holds
+back the User Guide. A host that does not answer (its robots.txt or sitemap, or two of
+its pages in a row) is down rather than failing: its pages are kept exactly as they
+were, the run carries on with the other hosts, and the manifest records since when.
+The weekly run warns about a host that is down and fails once it has been down for
+two weeks, which is the point to decide whether its pages leave `web_pages.toml`. A
 sitemap page that is not listed is reported on every run as "available, not included":
 add it under `[allow]` to fetch it, or under `[deny]` to stop the report.
 
