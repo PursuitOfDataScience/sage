@@ -6,15 +6,25 @@ Check out the [ORCA manual](https://www.faccts.de/docs/orca/6.0/manual/) for mor
 
 Keywords: `quantum chemistry`, `chemistry`
 
-## Available modules
-There are several ORCA modules on Midway3 that you can check via `module avail orca`:
+## Access requirements
 
-===+ "Midway3"
-    ```
-    ---------------------------- /software/modulefiles -----------------------------
-    orca/4.1  orca/4.2.1  orca/5.0.2(default)  orca/6.0.1  
-    orca/4.2  orca/5.0.0  orca/5.0.4
-    ```
+ORCA's academic license requires each user to individually register and accept the End User License Agreement (EULA) before using the software on RCC systems. ORCA cannot be made available cluster-wide due to these license terms.
+
+To request access:
+
+1. Register on the [ORCA Forum](https://orcaforum.kofo.mpg.de/index.php?register/){:target='_blank'} and accept the EULA when prompted. You will receive a confirmation email with the subject line "Confirmation ORCA Registration."
+2. Forward that confirmation email to [help@rcc.uchicago.edu](mailto:help@rcc.uchicago.edu) with your CNetID in the subject line.
+3. RCC will add your account to the ORCA access group. Access is typically granted within one business day.
+
+If you registered previously but no longer have access to the original confirmation email, include your [ORCA Forum profile URL](https://orcaforum.kofo.mpg.de){:target='_blank'} in your message and we can verify your registration that way.
+
+## Available modules
+
+To see the currently available ORCA modules on Midway3, run:
+
+```
+module avail orca
+```
 
 You can use `module show` to see the dependencies and environment variables set by a specified `orca` module, for example, `module show orca/6.0.1`:
 
@@ -50,14 +60,13 @@ ulimit -l unlimited
 
 cd $SLURM_SUBMIT_DIR
 
-# the environment variable ORCA_DIR may be set by the orca module loaded
+# ORCA_DIR is set by the orca module loaded above
 $ORCA_DIR/orca input.txt > output.log
 ```
 
 Note that ORCA supports MPI parallelization with a compatible version of OpenMPI. For the given example, `orca/6.0.1` is compatible with OpenMPI 4.1.x. Here, the binary `orca` will launch 8 MPI processes as specified in the `%pal` section of the input script `input.txt`. Below is a simple input script that performs a single-point Hartree-Fock calculation with the DEF2-SVP basis set using 8 MPI processes (add the `Opt` keyword for a geometry optimization).
 
 ```
-
 %pal
     nprocs 8
 end
