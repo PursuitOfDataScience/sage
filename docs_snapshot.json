@@ -1,12 +1,12 @@
 {
-  "refreshed_at": "2026-12-19 17:47 UTC",
+  "refreshed_at": "2026-12-26 18:07 UTC",
   "user_guide_commit": "9b1de60",
   "docs_files": 85,
   "web_files": 52,
-  "web_refreshed_at": "2026-12-19 17:47 UTC",
-  "sitemap_urls": 0,
-  "web_pages_fetched": 0,
-  "web_pages_changed": 0,
+  "web_refreshed_at": "2026-12-26 18:07 UTC",
+  "sitemap_urls": 101,
+  "web_pages_fetched": 18,
+  "web_pages_changed": 1,
   "web_pages_removed": 0,
   "web_pages_failed": 0
 }

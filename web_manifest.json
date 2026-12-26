@@ -1,23 +1,5 @@
 {
   "about": "Per-page state for tools/rcc-web-scrape.py: the sitemap lastmod and the sha256 of the file each page was last written as, its consecutive failed runs, and where its URL landed. Written by the weekly refresh.",
-  "hosts": {
-    "beag3.rcc.uchicago.edu": {
-      "down_since": "2026-12-13T16:19:26Z"
-    },
-    "cloud-skyway.rcc.uchicago.edu": {
-      "down_since": "2026-12-13T16:19:26Z"
-    },
-    "learn-radiology.rcc.uchicago.edu": {
-      "down_since": "2026-12-13T16:19:26Z"
-    },
-    "rcc.uchicago.edu": {
-      "down_since": "2026-12-19T17:38:40Z"
-    },
-    "vislab.rcc.uchicago.edu": {
-      "down_since": "2026-12-13T16:19:26Z"
-    }
-  },
-  "hosts_about": "Hosts the last run could not reach, and since when: their pages are held as they were until they answer again.",
   "pages": {
     "https://beag3.rcc.uchicago.edu": {
       "error": "",
@@ -205,9 +187,9 @@
       "file": "about-rcc_our-team.txt",
       "final_url": "https://rcc.uchicago.edu/about-rcc/our-team",
       "in_sitemap": true,
-      "lastmod": "2026-11-06T19:24Z",
+      "lastmod": "2026-12-22T16:19Z",
       "removed": "",
-      "sha256": "c9cdcaf7a7f5ffeef4d96d93cb37835e1b50de57c34719e7c36cc5bb677d5e90"
+      "sha256": "490c310052953005fd5787432ae1415035efb6e63563fe2283f35ef96f311d85"
     },
     "https://rcc.uchicago.edu/about-rcc/rcc-user-policy": {
       "error": "",
