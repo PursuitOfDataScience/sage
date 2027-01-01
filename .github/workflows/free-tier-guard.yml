@@ -1,0 +1,43 @@
+# Closes the Cloud Run app before it can leave Google's free grant.
+#
+# Google offers no spending cap, only emails. deploy/free_tier_guard.py reads the month's
+# usage and makes the service private at half the grant; its docstring has the reasoning
+# and the command that reopens it. A red run here is the notice that it closed the app, or
+# that it could not read the usage. Each run is a few seconds on GitHub's free minutes.
+name: Free tier guard
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: free-tier-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/48371073389/locations/global/workloadIdentityPools/github/providers/github
+          service_account: sage-deployer@sage-rcc-8dbf5f.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_lifetime: 300s
+
+      - name: Check the month's usage
+        env:
+          PROJECT_ID: sage-rcc-8dbf5f
+          REGION: us-central1
+          SERVICE: sage
+          GOOGLE_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: python3 deploy/free_tier_guard.py

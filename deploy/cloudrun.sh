@@ -137,7 +137,7 @@ gcloud run deploy "$SERVICE" \
   --cpu=1 \
   --memory=512Mi \
   --min-instances=0 \
-  --max-instances=3 \
+  --max-instances=1 \
   \
   `# Streamlit holds a WebSocket open for the life of the browser tab, and Cloud` \
   `# Run bills that as one long request. 3600s is the ceiling; past it the socket` \
@@ -154,29 +154,24 @@ gcloud run deploy "$SERVICE" \
   `# a Gemini key is on the free tier. Minting a replacement inside this project would` \
   `# look tidier and would quietly move it to the paid tier. See profiles/rcc.toml.` \
   --set-secrets="OPENROUTER_API_KEY=${SECRET}:latest,GEMINI_API_KEY=${GEMINI_SECRET}:latest" \
-  `# SAGE_DEFAULT_MODEL is what a fresh session STARTS on, and it is not implied by` \
-  `# the profile's provider order -- app.py:81 reads this variable and only falls` \
-  `# through to the first configured provider if it names nothing resolvable. Vertex` \
-  `# was first in the lineup and still would not have answered a single turn, because` \
-  `# the default resolved to openrouter/free and openrouter/free works. Failover order` \
-  `# and the default are two separate decisions; this is the second one.` \
+  `# EVERY MODEL HERE IS FREE, and that is a rule rather than a preference. This` \
+  `# deployment ran on Vertex until the trial credit ended in December 2026, and then a` \
+  `# public URL was spending real money per question. SAGE_VERTEX is unset, the runtime` \
+  `# account holds no Vertex role, and the Vertex and Gemini APIs are disabled in this` \
+  `# project, so no question anybody asks can be billed here. The Gemini key belongs to a` \
+  `# project with no billing account, and OpenRouter is narrowed to its free router,` \
+  `# which leaves out the paid stand-in the profile lists for other deployments.` \
   `#` \
-  `# 3.5 AND NOT 3.8. This was 3.6 until Google scheduled it for retirement on Vertex` \
-  `# (notice of 2026-10-05; a project still using it keeps it to 2027-01-28). 3.8 was the` \
-  `# replacement Google named then, and it is also the newer flash id and so the more` \
-  `# contended: a paid Vertex request is queued rather than shed, and the wait arrives as` \
-  `# latency with nothing in the log or on the page to name it. Both are now in the class` \
-  `# Google keeps for at least 12 months, so between them the order is measured latency.` \
-  `# gemini-4-hydrogen, the replacement the 2026-11-17 notice names, is a short-term` \
-  `# model, measured slower than 3.5, and not in the lineup. The measurements are in` \
-  `# profiles/rcc.toml, whose Vertex lineup leads with this same id, and` \
-  `# tests/test_profile.py fails if this variable and that list stop agreeing.` \
+  `# SAGE_DEFAULT_MODEL is what a fresh session STARTS on, and it is not implied by the` \
+  `# profile's provider order: app.py reads this variable and only falls through to the` \
+  `# first configured provider if it names nothing resolvable. It leads the google` \
+  `# lineup in profiles/rcc.toml, and tests/test_profile.py fails if they disagree.` \
   `#` \
   `# SAGE_TELEMETRY=stdout writes one JSON line per turn, model call, miss and rating,` \
   `# which Cloud Run ships to Cloud Logging as structured entries. deploy/observability.sh` \
   `# routes them on to BigQuery and counts them. NOT SAGE_FEEDBACK_LOG, which would also` \
   `# draw a rating row under every answer: nobody asked for that on this deployment.` \
-  --set-env-vars="SAGE_PROFILE=profiles/rcc.toml,SAGE_CALL_BUDGET=500,SAGE_VERTEX=1,SAGE_DEFAULT_MODEL=vertex:google/gemini-3.5-flash,SAGE_TELEMETRY=stdout,SAGE_DEPLOYMENT=cloudrun,SAGE_GIT_SHA=${GIT_SHA}"
+  --set-env-vars="SAGE_PROFILE=profiles/rcc.toml,SAGE_CALL_BUDGET=500,SAGE_DEFAULT_MODEL=google:models/gemini-3.6-flash,SAGE_OPENROUTER_MODELS=openrouter/free,SAGE_OPENROUTER_FREE_MARKS=openrouter/free,SAGE_TELEMETRY=stdout,SAGE_DEPLOYMENT=cloudrun,SAGE_GIT_SHA=${GIT_SHA}"
 
 URL="$(gcloud run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
 echo
