@@ -108,13 +108,26 @@ The settings in `cloudrun.sh` that keep it there:
 | flag | why |
 | --- | --- |
 | `--min-instances=0` | An always-warm instance is ~2.6M vCPU-s/month, 14× the grant. Costs a 5–15s cold start. |
-| `--max-instances=3` | The default is 100. One crawler on a public URL is otherwise an unbounded bill. |
+| `--max-instances=1` | The default is 100. One instance holds 80 open tabs, and it is the ceiling on compute. |
+| no `SAGE_VERTEX` | Vertex bills per token. Every model here is on a free tier: a Gemini key from a project with no billing account, then OpenRouter's free router. |
 | `--cpu=1 --memory=512Mi` | The corpus is 341 KB, so memory is Streamlit's baseline, not Sage's index. |
 | `SAGE_CALL_BUDGET=500` | Sage's own per-window cap on provider calls: a second, app-level brake. |
 
-Also worth doing once, in the console: a **budget alert at $1**. Note that budget
-alerts only notify; the things that actually bound spend are `max-instances` and the
-trial account not auto-upgrading.
+**The guard.** Google has no spending cap, and a budget alert only sends an email. So
+`free_tier_guard.py` runs every 15 minutes from GitHub Actions, reads the month's compute,
+traffic and requests, and at half of any grant makes the service private. The run goes red
+when it does, which is the notice. To reopen:
+
+```bash
+gcloud run services update sage --region=us-central1 --ingress=all
+```
+
+Worth doing once as well: a **budget alert at $1**, and turning off the model APIs in the
+deployed project, so nothing in it can be billed for a model:
+
+```bash
+gcloud services disable aiplatform.googleapis.com generativelanguage.googleapis.com
+```
 
 Artifact Registry's free storage is **0.5 GB**. Measured rather than estimated: the
 image is **221 MB**, so exactly two fit and a third does not. A cleanup policy is

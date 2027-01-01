@@ -49,8 +49,10 @@ if ! gcloud iam service-accounts describe "$SA" >/dev/null 2>&1; then
   gcloud iam service-accounts create "$DEPLOYER" --display-name="GitHub Actions deployer"
 fi
 
-# Deploy revisions, submit builds, push images. Not editor, not owner.
-for ROLE in roles/run.admin roles/cloudbuild.builds.editor roles/artifactregistry.writer; do
+# Deploy revisions, submit builds, push images, and read the usage metrics that
+# deploy/free_tier_guard.py acts on. Not editor, not owner.
+for ROLE in roles/run.admin roles/cloudbuild.builds.editor roles/artifactregistry.writer \
+            roles/monitoring.viewer; do
   gcloud projects add-iam-policy-binding "$PROJECT" \
     --member="serviceAccount:${SA}" --role="$ROLE" --condition=None >/dev/null
 done
